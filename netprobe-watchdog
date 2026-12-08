@@ -1,0 +1,80 @@
+#!/bin/bash
+# netmon versione 1.1.20261207-221750
+# Watchdog hardware della sonda: se il sistema si blocca del tutto (non solo la rete) il chip del
+# Raspberry Pi lo riavvia. Lo gestisce systemd (RuntimeWatchdogSec) con un file in system.conf.d.
+# Installazione: sudo install -m 755 -o root -g root netprobe-watchdog /usr/local/sbin/
+#
+#   netprobe-watchdog si          acceso (scelta salvata)
+#   netprobe-watchdog no          spento (scelta salvata)
+#   netprobe-watchdog stato       stampa si/no (file di systemd presente o no)
+#   netprobe-watchdog possibile   esce con 0 se il dispositivo ha un watchdog utilizzabile
+#   netprobe-watchdog scelta      stampa la scelta salvata (si, no o niente)
+#
+# Lo usano installa-sonda.sh e la sonda (pagina locale e pannello, via sudo solo con «si» e «no»).
+# La scelta sta in una cartella di root leggibile dalla sonda, mai in una scrivibile da lei: root non
+# scrive dove l'utente netprobe potrebbe mettere un collegamento a un altro file.
+set -u
+umask 022
+CONF=/etc/systemd/system.conf.d/netmon-watchdog.conf
+SYS=/var/lib/netprobe-sys
+CHOICE="$SYS/hw-watchdog"
+OLD_CHOICE=/etc/netprobe/hw-watchdog          # prima versione con il watchdog (8 novembre 2026): cartella della sonda
+TEXT='# netmon: watchdog hardware. Se il sistema si blocca, il Raspberry Pi si riavvia da solo.
+# Si sceglie con installa-sonda.sh, la pagina locale della sonda o il pannello (Stato sonda).
+[Manager]
+RuntimeWatchdogSec=15s
+RebootWatchdogSec=2min'
+
+possible() {   # c'è il chip, non è un container e nessun altro programma usa già il watchdog
+  [ -e /dev/watchdog ] || return 1
+  systemd-detect-virt --quiet --container 2>/dev/null && return 1
+  systemctl is-active --quiet watchdog.service 2>/dev/null && return 1
+  return 0
+}
+
+choice() {     # scelta salvata: si | no | (vuoto)
+  local v=
+  [ -f "$CHOICE" ] && [ ! -L "$CHOICE" ] && v=$(head -c 3 "$CHOICE" 2>/dev/null | tr -d '[:space:]')
+  if [ -z "$v" ] && [ -f "$OLD_CHOICE" ] && [ ! -L "$OLD_CHOICE" ]; then
+    v=$(head -c 3 "$OLD_CHOICE" 2>/dev/null | tr -d '[:space:]')
+  fi
+  case "$v" in si|no) printf '%s\n' "$v" ;; esac
+}
+
+save_choice() {   # $1 = si | no, in modo atomico nella cartella di root
+  install -d -m 755 -o root -g root "$SYS"
+  local t
+  t=$(mktemp "$CHOICE.XXXXXX") || exit 1
+  printf '%s\n' "$1" > "$t" && chmod 644 "$t" && mv -f "$t" "$CHOICE" || { rm -f "$t"; exit 1; }
+  rm -f "$OLD_CHOICE" 2>/dev/null || true       # la vecchia posizione non serve più
+}
+
+case "${1:-}" in
+  si)
+    [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
+    save_choice si
+    if ! possible; then
+      echo "Watchdog hardware non disponibile su questo dispositivo (nessun /dev/watchdog, container o già usato da un altro programma)."
+      exit 3
+    fi
+    if [ "$(cat "$CONF" 2>/dev/null)" != "$TEXT" ]; then
+      install -d -m 755 -o root -g root "${CONF%/*}"
+      printf '%s\n' "$TEXT" > "$CONF.tmp" && chmod 644 "$CONF.tmp" && mv -f "$CONF.tmp" "$CONF" || exit 1
+      systemctl daemon-reexec || { echo "systemctl daemon-reexec non riuscito"; exit 1; }
+    fi
+    echo "Watchdog hardware attivo: se il sistema si blocca, la sonda si riavvia da sola."
+    ;;
+  no)
+    [ "$(id -u)" -eq 0 ] || { echo "serve root" >&2; exit 1; }
+    save_choice no
+    if [ -f "$CONF" ]; then
+      rm -f "$CONF"
+      systemctl daemon-reexec || { echo "systemctl daemon-reexec non riuscito"; exit 1; }
+    fi
+    echo "Watchdog hardware spento."
+    ;;
+  stato) [ -f "$CONF" ] && echo si || echo no ;;
+  possibile) possible ;;
+  scelta) choice ;;
+  *) echo "uso: netprobe-watchdog si|no|stato|possibile|scelta" >&2; exit 2 ;;
+esac

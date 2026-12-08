@@ -1,0 +1,9 @@
+# netmon versione 1.1.20261207-221750
+[Unit]
+Description=netmon - pagina di configurazione della sonda (avvio su richiesta)
+
+[Socket]
+ListenStream=0.0.0.0:8080
+
+[Install]
+WantedBy=sockets.target

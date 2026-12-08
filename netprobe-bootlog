@@ -1,0 +1,131 @@
+#!/usr/bin/python3
+# netmon versione 1.1.20261207-221750
+"""Riassunto dell'avvio precedente della sonda, dal registro di sistema (journald).
+
+Installazione: sudo install -m 755 -o root -g root netprobe-bootlog /usr/local/sbin/
+La sonda (utente netprobe) lo lancia con sudo, solo senza argomenti, dopo ogni riavvio: così legge
+il riassunto filtrato e non tutto il registro di sistema. Stampa un oggetto JSON su una riga:
+
+  persistent   il registro è conservato tra i riavvii (altrimenti dell'avvio precedente non resta nulla)
+  start, end   primo e ultimo messaggio dell'avvio precedente (secondi Unix)
+  clean        l'avvio precedente è finito con uno spegnimento o un riavvio regolare
+  counts       quante volte compaiono sottotensione, errori della scheda SD, del filesystem, memoria
+               esaurita, Wi-Fi, rete, watchdog, crash e temperatura
+  important    le righe che hanno fatto contare qualcosa (le ultime IMPORTANT)
+  last         le ultime LAST righe prima della fine
+  probe        le ultime righe del servizio netmon-probe
+
+Ogni riga è [secondi Unix, "programma: messaggio"], al massimo LINE caratteri.
+"""
+import collections
+import json
+import re
+import subprocess
+import sys
+
+SCAN = 20000          # righe lette al massimo (le ultime dell'avvio precedente)
+LAST = 30
+PROBE_LAST = 15
+IMPORTANT = 25
+LINE = 220
+PATTERNS = {
+    "undervoltage": re.compile(r"under-?voltage|voltage normali[sz]ed", re.I),
+    "sd": re.compile(r"\bmmc\d+: .*(error|timeout|fail)|mmcblk\d.*error|I/O error|Buffer I/O", re.I),
+    "fs": re.compile(r"EXT4-fs (error|warning)|Remounting filesystem read-only|journal (aborted|has aborted)", re.I),
+    "oom": re.compile(r"Out of memory|oom-kill|invoked oom-killer", re.I),
+    "wifi": re.compile(r"brcmf|wlan\d: .*(fail|timeout|disassociat|deauth|reason)", re.I),
+    "net": re.compile(r"eth\d: Link is Down|NetworkManager.*(failed|disconnected|activation .* failed)", re.I),
+    "watchdog": re.compile(r"\bwatchdog\b", re.I),
+    "crash": re.compile(r"segfault|Kernel panic|\bOops\b|\bBUG:|Traceback|core dumped", re.I),
+    "temp": re.compile(r"(over|high|critical).{0,20}temperature|thermal.{0,30}(trip|critical|throttl)", re.I),
+}
+SHUTDOWN = re.compile(r"Reached target .*(Reboot|Power-?Off|Shutdown|Halt)|systemd-shutdown|"
+                      r"System is (rebooting|powering down|halting)|Shutting down\.", re.I)
+
+
+def parse(line):
+    """'1731058353.123456 host programma[123]: messaggio' → (secondi, 'programma[123]: messaggio')."""
+    parts = line.rstrip("\n").split(" ", 2)
+    if len(parts) < 3:
+        return None
+    try:
+        ts = float(parts[0])
+    except ValueError:
+        return None
+    return ts, parts[2][:LINE]
+
+
+def summarize(lines, probe_lines=(), first_ts=None):
+    """Riassunto da righe nel formato di «journalctl -o short-unix» (dall'avvio precedente)."""
+    counts = {k: 0 for k in PATTERNS}
+    important = collections.deque(maxlen=IMPORTANT)
+    last = collections.deque(maxlen=LAST)
+    end, clean = None, False
+    for raw in lines:
+        item = parse(raw)
+        if item is None:
+            continue
+        ts, text = item
+        end = ts
+        last.append([ts, text])
+        hit = False
+        for k, rx in PATTERNS.items():
+            if rx.search(text):
+                counts[k] += 1
+                hit = True
+        if hit:
+            important.append([ts, text])
+        if SHUTDOWN.search(text):
+            clean = True
+    probe = [list(x) for x in (parse(r) for r in probe_lines) if x][-PROBE_LAST:]
+    return {"persistent": True, "start": first_ts if first_ts is not None else (last[0][0] if last else None),
+            "end": end, "clean": clean, "counts": counts, "important": list(important), "last": list(last),
+            "probe": probe}
+
+
+def journal(*args, limit=None):
+    """Righe di journalctl (al massimo `limit`), [] se non si può leggere."""
+    cmd = ["journalctl", "--no-pager", "-q", "-o", "short-unix", *args]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out = []
+    try:
+        for line in p.stdout:
+            out.append(line)
+            if limit and len(out) >= limit:
+                break
+    finally:
+        p.kill()
+        p.wait(timeout=10)
+    return out
+
+
+def boots():
+    try:
+        r = subprocess.run(["journalctl", "--list-boots", "--no-pager", "-q"], capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len([ln for ln in r.stdout.splitlines() if ln.strip()])
+
+
+def main():
+    if len(sys.argv) > 1:
+        print("uso: netprobe-bootlog (senza argomenti)", file=sys.stderr)
+        return 2
+    if boots() < 2:
+        print(json.dumps({"persistent": False}))
+        return 0
+    first = journal("-b", "-1", limit=1)
+    first_ts = (parse(first[0]) or (None,))[0] if first else None
+    lines = journal("-b", "-1", "-n", str(SCAN))
+    probe = journal("-b", "-1", "-u", "netmon-probe", "-n", str(PROBE_LAST))
+    print(json.dumps(summarize(lines, probe, first_ts), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
